@@ -6,17 +6,18 @@ A high-performance command-line interface for browsing RAI Televideo, the Italia
 
 ## Features
 
-- **High-quality image rendering** with automatic terminal protocol detection (iTerm2, Kitty, Sixel, or Unicode half-blocks).
-- **Full-screen TUI** with fixed header and footer bars.
-- **Fast navigation** with arrow keys and direct page jumping.
-- **5-minute caching** for faster page loads.
-- **Navy blue status bars** with white text, classic teletext style.
+- **Dual text and image modes**: Starts in fast, crisp text mode with word-wrapping and native terminal text selection; press `v` anytime to toggle classic teletext PNG image rendering.
+- **Automatic terminal graphics detection**: Supports iTerm2, Kitty, Sixel, and Unicode half-block fallback via `ratatui-image`.
+- **Responsive non-blocking TUI**: Fetches pages on a background worker thread so the interface never freezes while loading.
+- **Smart page & sub-page navigation**: Uses RAI's live page index to step cleanly between available pages and sub-pages, plus direct 3-digit page jumping.
+- **5-minute bounded caching**: Caches text, images, and the page index in memory with automatic TTL expiration and capacity caps.
+- **Navy blue status bars**: Classic teletext-inspired header and footer bars.
 
 ## Building the project
 
 ### Prerequisites
 
-- Rust 1.70 or higher
+- Rust 1.82 or higher
 - A terminal that supports 24-bit true color
 - Recommended terminals:
   - iTerm2 (macOS)
@@ -54,27 +55,27 @@ televideo
 
 ### Navigation
 
-- **← / →** - Previous/Next page
+- **← / →** - Previous/Next available page
 - **↑ / ↓** - Previous/Next sub-page
 - **0-9** - Type a page number (100-899)
 - **Enter** - Go to the typed page number
 - **Backspace** - Delete last digit of page number
-- **Escape** - Clear page number input
-- **c** - Clear image cache
+- **Escape** - Clear page number input or status message
+- **v** - Toggle between Text and Image view
+- **j / k** or **PageUp / PageDown** - Scroll long text pages vertically
+- **c** - Clear cache and reload current page
 - **q** or **Ctrl+C** - Quit the application
 
 ## How it works
 
-The application:
-
-1. Fetches PNG images from RAI's Televideo servers
-2. Automatically detects terminal capabilities and uses the best available rendering method:
-   - iTerm2 inline images protocol (best quality)
+1. Fetches page metadata, text content, and the live page index over HTTPS from RAI's Televideo JSON API (`rainews.it`).
+2. Fetches 16:9 teletext PNG pages over HTTPS on demand when viewing in Image mode.
+3. Automatically detects terminal capabilities and selects the best image protocol:
+   - iTerm2 inline images protocol
    - Kitty graphics protocol
    - Sixel protocol
-   - Unicode half-blocks (▄) as fallback
-3. Uses `ratatui` for precise TUI layout control (header always at top, footer at bottom)
-4. Implements a 5-minute cache to reduce server requests
+   - Unicode half-blocks (`▄`) as fallback
+4. Uses `ratatui` for full-screen TUI layout with a background worker thread and 5-minute bounded in-memory caches.
 
 ## License
 

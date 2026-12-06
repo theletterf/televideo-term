@@ -2,6 +2,10 @@
 name = "televideo"
 version = "0.1.0"
 edition = "2021"
+description = "A terminal UI for browsing RAI Televideo, the Italian teletext service"
+license = "MIT"
+repository = "https://github.com/theletterf/televideo-term"
+readme = "README.md"
 
 [[bin]]
 name = "televideo"
@@ -12,8 +16,8 @@ ratatui = "0.29"
 crossterm = "0.28"
 reqwest = { version = "0.12", features = ["blocking"] }
 anyhow = "1.0"
-scraper = "0.20"
-chrono = "0.4"
-regex = "1.11"
-image = "0.25"
-ratatui-image = "8.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+unicode-width = "0.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+ratatui-image = { version = "8.0", default-features = false, features = ["crossterm"] }
