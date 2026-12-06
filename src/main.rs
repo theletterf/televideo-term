@@ -1,4 +1,5 @@
 mod client;
+mod teletext;
 
 use anyhow::Result;
 use client::{PageIndex, TelevideoClient, TelevideoPage};
@@ -16,10 +17,11 @@ use ratatui::{
     Terminal,
 };
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol, Resize, StatefulImage};
-use std::io;
+use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
+use teletext::{BlockStyle, TeletextPage, TeletextView};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const MIN_PAGE: u16 = 100;
@@ -31,6 +33,7 @@ const BAR_BG: Color = Color::Rgb(0, 0, 128);
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum DisplayMode {
     Text,
+    Teletext,
     Image,
 }
 
@@ -58,6 +61,12 @@ enum WorkerResponse {
         page: u16,
         part: u16,
         result: Result<image::DynamicImage, String>,
+    },
+    Teletext {
+        request_id: u64,
+        page: u16,
+        part: u16,
+        result: Result<TeletextPage, String>,
     },
 }
 
@@ -122,6 +131,18 @@ fn spawn_worker() -> Result<(Sender<WorkerCommand>, Receiver<WorkerResponse>)> {
                             result,
                         });
                     }
+                    DisplayMode::Teletext => {
+                        let result = client
+                            .fetch_image(page, part)
+                            .map(|img| teletext::decode(&img.to_rgb8()))
+                            .map_err(|e| e.to_string());
+                        let _ = resp_tx.send(WorkerResponse::Teletext {
+                            request_id,
+                            page,
+                            part,
+                            result,
+                        });
+                    }
                     DisplayMode::Image => {
                         let result = client.fetch_image(page, part).map_err(|e| e.to_string());
                         let _ = resp_tx.send(WorkerResponse::Image {
@@ -153,6 +174,9 @@ struct App {
     loaded_text_key: Option<(u16, u16)>,
     image_state: Option<StatefulProtocol>,
     loaded_image_key: Option<(u16, u16)>,
+    teletext: Option<TeletextPage>,
+    loaded_teletext_key: Option<(u16, u16)>,
+    block_style: BlockStyle,
     scroll_offset: u16,
     error: Option<String>,
     message: Option<String>,
@@ -179,12 +203,15 @@ impl App {
             loaded_text_key: None,
             image_state: None,
             loaded_image_key: None,
+            teletext: None,
+            loaded_teletext_key: None,
+            block_style: BlockStyle::detect(),
             scroll_offset: 0,
             error: None,
             message: None,
             loading: false,
             active_request_id: 0,
-            display_mode: DisplayMode::Text,
+            display_mode: DisplayMode::Teletext,
             picker,
         }
     }
@@ -203,6 +230,10 @@ impl App {
             self.image_state = None;
             self.loaded_image_key = None;
         }
+        if self.loaded_teletext_key != Some(key) {
+            self.teletext = None;
+            self.loaded_teletext_key = None;
+        }
 
         self.current_page = page;
         self.current_part = part;
@@ -219,6 +250,9 @@ impl App {
         let key = (self.current_page, self.current_part);
         let already_loaded = match self.display_mode {
             DisplayMode::Text => self.loaded_text_key == Some(key) && self.content.is_some(),
+            DisplayMode::Teletext => {
+                self.loaded_teletext_key == Some(key) && self.teletext.is_some()
+            }
             DisplayMode::Image => self.loaded_image_key == Some(key) && self.image_state.is_some(),
         };
 
@@ -241,7 +275,8 @@ impl App {
 
     fn toggle_display_mode(&mut self) {
         self.display_mode = match self.display_mode {
-            DisplayMode::Text => DisplayMode::Image,
+            DisplayMode::Text => DisplayMode::Teletext,
+            DisplayMode::Teletext => DisplayMode::Image,
             DisplayMode::Image => DisplayMode::Text,
         };
         self.scroll_offset = 0;
@@ -256,6 +291,8 @@ impl App {
         self.loaded_text_key = None;
         self.image_state = None;
         self.loaded_image_key = None;
+        self.teletext = None;
+        self.loaded_teletext_key = None;
         self.page_index = None;
         self.message = Some("Cache cleared!".to_string());
         self.request_index();
@@ -318,6 +355,29 @@ impl App {
                         }
                     }
                 }
+                WorkerResponse::Teletext {
+                    request_id,
+                    page,
+                    part,
+                    result,
+                } => {
+                    if request_id != self.active_request_id {
+                        continue;
+                    }
+                    self.loading = false;
+                    match result {
+                        Ok(decoded) => {
+                            self.teletext = Some(decoded);
+                            self.loaded_teletext_key = Some((page, part));
+                            self.error = None;
+                        }
+                        Err(err) => {
+                            self.teletext = None;
+                            self.loaded_teletext_key = None;
+                            self.error = Some(err);
+                        }
+                    }
+                }
             }
         }
     }
@@ -351,6 +411,11 @@ impl App {
 }
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        return run_cli(&args);
+    }
+
     install_panic_hook();
 
     // Create picker before entering raw mode to allow stdio queries
@@ -377,10 +442,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn run_app<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
-    app: &mut App,
-) -> Result<()> {
+fn run_app<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<()> {
     loop {
         app.poll_responses();
         terminal.draw(|f| ui(f, app))?;
@@ -401,6 +463,11 @@ fn run_app<B: ratatui::backend::Backend>(
                     }
                     KeyCode::Char('v') => {
                         app.toggle_display_mode();
+                    }
+                    KeyCode::Char('b') if app.display_mode == DisplayMode::Teletext => {
+                        app.block_style = app.block_style.toggled();
+                        app.message =
+                            Some(format!("Graphics drawn with {}", app.block_style.label()));
                     }
                     KeyCode::Left => {
                         if let Some(prev) = app.prev_page_number() {
@@ -462,6 +529,115 @@ fn run_app<B: ratatui::backend::Backend>(
     }
 }
 
+const USAGE: &str = "\
+Usage:
+  televideo                         Browse Televideo in the terminal
+  televideo --print PAGE[.SUB]      Print a page as teletext and exit
+  televideo --print FILE.png        Print a saved page image as teletext
+
+Options for --print:
+  --size COLSxROWS   Output size (default: terminal size, else 80x25)
+  --blocks KIND      sextant or quadrant (default: detected)";
+
+fn run_cli(args: &[String]) -> Result<()> {
+    let mut target = None;
+    let mut size = None;
+    let mut style = BlockStyle::detect();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--print" => target = iter.next().cloned(),
+            "--size" => {
+                let value = iter.next().map(String::as_str).unwrap_or_default();
+                size =
+                    Some(parse_size(value).ok_or_else(|| {
+                        anyhow::anyhow!("--size expects COLSxROWS, got '{}'", value)
+                    })?);
+            }
+            "--blocks" => {
+                style = match iter.next().map(String::as_str) {
+                    Some("sextant") => BlockStyle::Sextant,
+                    Some("quadrant") => BlockStyle::Quadrant,
+                    other => anyhow::bail!("--blocks expects sextant or quadrant, got {:?}", other),
+                }
+            }
+            "-h" | "--help" => {
+                println!("{}", USAGE);
+                return Ok(());
+            }
+            other => anyhow::bail!("Unknown argument '{}'\n\n{}", other, USAGE),
+        }
+    }
+
+    let target = target.ok_or_else(|| anyhow::anyhow!("--print needs a page\n\n{}", USAGE))?;
+    let img = if target.to_ascii_lowercase().ends_with(".png") {
+        image::open(&target)?
+    } else {
+        let (page, part) = match target.split_once('.') {
+            Some((p, s)) => (p, s.parse::<u16>()?),
+            None => (target.as_str(), 1),
+        };
+        let page = parse_page_input(page).map_err(anyhow::Error::msg)?;
+        TelevideoClient::new()?.fetch_image(page, part)?
+    };
+
+    let decoded = teletext::decode(&img.to_rgb8());
+    let (cols, rows) = size
+        .or_else(|| {
+            crossterm::terminal::size()
+                .ok()
+                .map(|(c, r)| (c, r.saturating_sub(1)))
+        })
+        .unwrap_or((80, 25));
+    let area = ratatui::layout::Rect::new(0, 0, cols, rows);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    ratatui::widgets::Widget::render(TeletextView::new(&decoded, style), area, &mut buf);
+    let page_rect = teletext::fit_page(area).rect;
+
+    let mut out = io::stdout().lock();
+    out.write_all(buffer_to_ansi(&buf, page_rect).as_bytes())?;
+    Ok(())
+}
+
+fn parse_size(value: &str) -> Option<(u16, u16)> {
+    let (c, r) = value.split_once('x')?;
+    let (c, r) = (c.parse().ok()?, r.parse().ok()?);
+    (c > 0 && r > 0).then_some((c, r))
+}
+
+/// Serialises part of a buffer as 24-bit ANSI text.
+fn buffer_to_ansi(buf: &ratatui::buffer::Buffer, rect: ratatui::layout::Rect) -> String {
+    let rgb = |c: Color| match c {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => (0, 0, 0),
+    };
+    let mut out = String::new();
+    for y in rect.top()..rect.bottom() {
+        let mut last = None;
+        for x in rect.left()..rect.right() {
+            let cell = &buf[(x, y)];
+            let key = (cell.fg, cell.bg, cell.modifier);
+            if last != Some(key) {
+                let (fr, fg, fb) = rgb(cell.fg);
+                let (br, bg, bb) = rgb(cell.bg);
+                let bold = if cell.modifier.contains(Modifier::BOLD) {
+                    "1;"
+                } else {
+                    ""
+                };
+                out.push_str(&format!(
+                    "\x1b[0;{}38;2;{};{};{};48;2;{};{};{}m",
+                    bold, fr, fg, fb, br, bg, bb
+                ));
+                last = Some(key);
+            }
+            out.push_str(cell.symbol());
+        }
+        out.push_str("\x1b[0m\n");
+    }
+    out
+}
+
 fn parse_page_input(input: &str) -> Result<u16, String> {
     match input.parse::<u16>() {
         Ok(page) if (MIN_PAGE..=MAX_PAGE).contains(&page) => Ok(page),
@@ -472,12 +648,17 @@ fn parse_page_input(input: &str) -> Result<u16, String> {
 fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let size = f.area();
 
+    let (show_header, show_footer) = if app.display_mode == DisplayMode::Teletext {
+        teletext_bars(size)
+    } else {
+        (true, true)
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
+            Constraint::Length(u16::from(show_header)),
             Constraint::Min(0),
-            Constraint::Length(1),
+            Constraint::Length(u16::from(show_footer)),
         ])
         .split(size);
 
@@ -493,6 +674,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
 
     let mode_tag = match app.display_mode {
         DisplayMode::Text => "TEXT",
+        DisplayMode::Teletext => "TELETEXT",
         DisplayMode::Image => "IMAGE",
     };
 
@@ -511,7 +693,9 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
 
     let header_line = create_bar(&header_text, &header_right, size.width);
     let header = Paragraph::new(header_line).style(Style::default().bg(BAR_BG).fg(Color::White));
-    f.render_widget(header, chunks[0]);
+    if show_header {
+        f.render_widget(header, chunks[0]);
+    }
 
     let content_area = chunks[1];
     if app.loading {
@@ -524,16 +708,28 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 if let Some(ref page_content) = app.content {
                     if page_content.is_graphical_only {
                         let hint = if app.max_part_for_current_page() > app.current_part {
-                            "Graphical page — press [v] for image view, or [↓] for next sub-page"
+                            "Graphical page — press [v] for teletext view, or [↓] for next sub-page"
                         } else {
-                            "Graphical page — press [v] for image view"
+                            "Graphical page — press [v] for teletext view"
                         };
                         render_centered_notice(f, content_area, hint, Color::Cyan);
                     } else {
                         render_text_page(f, content_area, page_content, &mut app.scroll_offset);
                     }
                 } else {
-                    render_centered_notice(f, content_area, "No text content loaded", Color::DarkGray);
+                    render_centered_notice(
+                        f,
+                        content_area,
+                        "No text content loaded",
+                        Color::DarkGray,
+                    );
+                }
+            }
+            DisplayMode::Teletext => {
+                if let Some(ref page) = app.teletext {
+                    f.render_widget(TeletextView::new(page, app.block_style), content_area);
+                } else {
+                    render_centered_notice(f, content_area, "No page loaded", Color::DarkGray);
                 }
             }
             DisplayMode::Image => {
@@ -551,6 +747,9 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         format!("  {}", msg)
     } else if !app.page_input_buffer.is_empty() {
         format!("  Go to page: {}_", app.page_input_buffer)
+    } else if app.display_mode == DisplayMode::Teletext {
+        "  [←/→] Page  [↑/↓] Sub-page  [0-9] Jump  [v] View  [b] Blocks  [c] Clear cache  [q] Quit"
+            .to_string()
     } else {
         "  [←/→] Page  [↑/↓] Sub-page  [0-9] Jump  [v] Toggle view  [c] Clear cache  [q] Quit"
             .to_string()
@@ -558,7 +757,39 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
 
     let footer_line = create_bar(&footer_text, "", size.width);
     let footer = Paragraph::new(footer_line).style(Style::default().bg(BAR_BG).fg(Color::White));
-    f.render_widget(footer, chunks[2]);
+    if show_footer {
+        f.render_widget(footer, chunks[2]);
+    } else if app.message.is_some() || !app.page_input_buffer.is_empty() {
+        // No room for a permanent footer: show input and messages over the
+        // page's last row only while there is something to say.
+        let last_row = ratatui::layout::Rect {
+            y: size.bottom().saturating_sub(1),
+            height: size.height.min(1),
+            ..size
+        };
+        f.render_widget(footer, last_row);
+    }
+}
+
+/// Whether the header and footer bars fit in teletext mode without making
+/// the page smaller or cutting rows off it.
+fn teletext_bars(size: ratatui::layout::Rect) -> (bool, bool) {
+    let full = teletext::fit_page(size);
+    let same_with = |bars: u16| {
+        let area = ratatui::layout::Rect {
+            height: size.height.saturating_sub(bars),
+            ..size
+        };
+        let l = teletext::fit_page(area);
+        (l.scale_x, l.scale_y, l.rect.height) == (full.scale_x, full.scale_y, full.rect.height)
+    };
+    if same_with(2) {
+        (true, true)
+    } else if same_with(1) {
+        (false, true)
+    } else {
+        (false, false)
+    }
 }
 
 fn render_centered_notice(
@@ -568,7 +799,12 @@ fn render_centered_notice(
     color: Color,
 ) {
     let available_width = area.width as usize;
-    let wrapped = wrap_text(text, available_width.saturating_sub(4).clamp(1, MAX_TEXT_COLUMN_WIDTH));
+    let wrapped = wrap_text(
+        text,
+        available_width
+            .saturating_sub(4)
+            .clamp(1, MAX_TEXT_COLUMN_WIDTH),
+    );
     let vertical_padding = (area.height as usize).saturating_sub(wrapped.len()) / 2;
 
     let mut lines: Vec<Line> = vec![Line::from(""); vertical_padding];
@@ -757,6 +993,17 @@ fn create_bar(left: &str, right: &str, width: u16) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teletext_bars_give_way_to_the_page() {
+        let r = |w, h| ratatui::layout::Rect::new(0, 0, w, h);
+        assert_eq!(teletext_bars(r(80, 30)), (true, true));
+        assert_eq!(teletext_bars(r(80, 26)), (false, true));
+        assert_eq!(teletext_bars(r(80, 24)), (false, false));
+        // At 50 rows, keeping the bars would halve the page.
+        assert_eq!(teletext_bars(r(160, 50)), (false, false));
+        assert_eq!(teletext_bars(r(160, 52)), (true, true));
+    }
 
     #[test]
     fn validates_page_input_bounds() {
