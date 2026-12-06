@@ -529,7 +529,117 @@ fn sextant_char(bits: u8) -> char {
     }
 }
 
-/// Draws a decoded page scaled to fit the area, keeping its proportions.
+/// Where each teletext column and row lands on the terminal. Every cell gets
+/// a whole number of terminal cells (so mosaic blocks stay on the terminal
+/// grid), but sizes may differ by one so the page can fill any area.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageLayout {
+    /// The visible part of the page; clipped when the area is under 40x25.
+    pub rect: Rect,
+    /// Terminal offset of each column's left edge, plus the right edge.
+    col_starts: [u16; COLS + 1],
+    /// Terminal offset of each row's top edge, plus the bottom edge.
+    row_starts: [u16; ROWS + 1],
+}
+
+impl PageLayout {
+    /// The teletext cell drawn at terminal cell (tx, ty), relative to `rect`.
+    fn owner(&self, tx: u16, ty: u16) -> (usize, usize) {
+        let find = |starts: &[u16], t: u16, n: usize| {
+            starts[1..].iter().position(|&end| t < end).unwrap_or(n - 1)
+        };
+        (find(&self.col_starts, tx, COLS), find(&self.row_starts, ty, ROWS))
+    }
+
+    fn col_span(&self, col: usize) -> (u16, u16) {
+        (self.col_starts[col], self.col_starts[col + 1] - self.col_starts[col])
+    }
+
+    fn row_span(&self, row: usize) -> (u16, u16) {
+        (self.row_starts[row], self.row_starts[row + 1] - self.row_starts[row])
+    }
+}
+
+/// Splits `total` as evenly as possible into `n` parts.
+fn even_parts(total: u16, n: usize) -> impl Iterator<Item = u16> {
+    let n16 = n as u16;
+    (0..n16).map(move |i| (i + 1) * total / n16 - i * total / n16)
+}
+
+fn starts<const N: usize, const M: usize>(sizes: [u16; N]) -> [u16; M] {
+    let mut out = [0u16; M];
+    for i in 0..N {
+        out[i + 1] = out[i] + sizes[i];
+    }
+    out
+}
+
+/// Row heights for `total` terminal rows, and rows left over as margin.
+/// Every row gets the same base height. Spare rows go first to empty rows,
+/// then to rows holding only graphics (each growing to at most four times
+/// its height), so lines of text keep even spacing. What is left after that
+/// becomes margin if it is modest, or is spread over all rows if not.
+fn row_heights(total: u16, page: &TeletextPage) -> ([u16; ROWS], u16) {
+    let base = (total / ROWS as u16).max(1);
+    let mut heights = [base; ROWS];
+    let mut extra = total.saturating_sub(base * ROWS as u16);
+
+    let row_has = |row: usize, f: &dyn Fn(&Cell) -> bool| (0..COLS).any(|col| f(page.cell(row, col)));
+    let is_text = |cell: &Cell| matches!(cell.glyph, Glyph::Char(_)) || cell.height != Height::Single;
+    let is_graphic = |cell: &Cell| matches!(cell.glyph, Glyph::Mosaic(_) | Glyph::Bitmap(_));
+    let empty: Vec<usize> = (0..ROWS)
+        .filter(|&r| !row_has(r, &is_text) && !row_has(r, &is_graphic))
+        .collect();
+    let graphic: Vec<usize> = (0..ROWS)
+        .filter(|&r| !row_has(r, &is_text) && row_has(r, &is_graphic))
+        .collect();
+
+    for tier in [empty, graphic] {
+        let give = extra.min(MAX_ROW_GROWTH * base * tier.len() as u16);
+        for (&row, add) in tier.iter().zip(even_parts(give, tier.len())) {
+            heights[row] += add;
+        }
+        extra -= give;
+    }
+
+    if extra <= MAX_MARGIN_ROWS.max(total / 4) {
+        return (heights, extra);
+    }
+    for (h, add) in heights.iter_mut().zip(even_parts(extra, ROWS)) {
+        *h += add;
+    }
+    (heights, 0)
+}
+
+/// How many base heights an empty or graphics-only row may grow by.
+const MAX_ROW_GROWTH: u16 = 3;
+/// Spare rows that may always be left as margin rather than stretching
+/// rows of text (more are allowed on taller screens).
+const MAX_MARGIN_ROWS: u16 = 6;
+
+/// Lays the page out over `area`, filling its width and, as far as text
+/// spacing allows, its height.
+pub fn fit_page(area: Rect, page: &TeletextPage) -> PageLayout {
+    let mut widths = [1u16; COLS];
+    for (w, part) in widths.iter_mut().zip(even_parts(area.width.max(COLS as u16), COLS)) {
+        *w = part;
+    }
+    let col_starts = starts(widths);
+    let (heights, margin) = row_heights(area.height, page);
+    let row_starts = starts(heights);
+    PageLayout {
+        rect: Rect {
+            y: area.y + margin / 2,
+            width: col_starts[COLS].min(area.width),
+            height: row_starts[ROWS].min(area.height),
+            ..area
+        },
+        col_starts,
+        row_starts,
+    }
+}
+
+/// Draws a decoded page filling the area.
 pub struct TeletextView<'a> {
     page: &'a TeletextPage,
     style: BlockStyle,
@@ -541,94 +651,154 @@ impl<'a> TeletextView<'a> {
     }
 }
 
-/// Where and how big a page is drawn. Scale factors are whole numbers of
-/// terminal cells per teletext cell: that keeps every mosaic block on the
-/// terminal grid and text evenly spaced, which fractional scaling cannot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PageLayout {
-    /// The visible part of the page; clipped when the area is under 40x25.
-    pub rect: Rect,
-    pub scale_x: u16,
-    pub scale_y: u16,
+/// A stretch of text in one row: characters with at most single blanks
+/// between them, on one background.
+struct TextRun {
+    row: usize,
+    start: usize,
+    /// Exclusive end column.
+    end: usize,
+    /// Whether the run sits alone, centred, in a block of its background,
+    /// like a heading in a coloured box.
+    centred: Option<(usize, usize)>,
 }
 
-impl PageLayout {
-    /// The teletext cell drawn at terminal cell (tx, ty), relative to `rect`.
-    fn owner(&self, tx: u16, ty: u16) -> (usize, usize) {
-        let col = usize::from(tx / self.scale_x).min(COLS - 1);
-        let row = usize::from(ty / self.scale_y).min(ROWS - 1);
-        (col, row)
-    }
+fn is_rule(ch: char) -> bool {
+    matches!(ch, '─' | '━')
+}
 
-    fn col_start(&self, col: usize) -> u16 {
-        col as u16 * self.scale_x
-    }
-
-    fn row_start(&self, row: usize) -> u16 {
-        row as u16 * self.scale_y
+fn text_char(cell: &Cell) -> Option<char> {
+    match (cell.glyph, cell.height) {
+        (Glyph::Char(ch), Height::Single | Height::DoubleTop) if !is_rule(ch) => Some(ch),
+        _ => None,
     }
 }
 
-/// The largest whole-number scaling of the page that fits in `area`, centred.
-/// Teletext cells are roughly square and terminal cells roughly twice as tall
-/// as wide, so the page uses about twice as many columns as rows per cell.
-pub fn fit_page(area: Rect) -> PageLayout {
-    let max_x = (area.width / COLS as u16).max(1);
-    let max_y = (area.height / ROWS as u16).max(1);
-    let scale_y = max_y.min(max_x.div_ceil(2)).max(1);
-    let scale_x = max_x.min(2 * scale_y);
-    let width = (COLS as u16 * scale_x).min(area.width);
-    let height = (ROWS as u16 * scale_y).min(area.height);
-    PageLayout {
-        rect: Rect {
-            x: area.x + (area.width - width) / 2,
-            y: area.y + (area.height - height) / 2,
-            width,
-            height,
-        },
-        scale_x,
-        scale_y,
+fn text_runs(page: &TeletextPage) -> Vec<TextRun> {
+    let mut runs = Vec::new();
+    for row in 0..ROWS {
+        let mut row_runs: Vec<TextRun> = Vec::new();
+        let mut col = 0;
+        while col < COLS {
+            if text_char(page.cell(row, col)).is_none() {
+                col += 1;
+                continue;
+            }
+            let bg = page.cell(row, col).bg;
+            let height = page.cell(row, col).height;
+            // Characters must match the run's background and height; the
+            // blank between two words only its background (blanks in a
+            // double-height row are not themselves marked double).
+            let joins = |c: usize| {
+                let cell = page.cell(row, c);
+                cell.bg == bg && cell.height == height && text_char(cell).is_some()
+            };
+            let start = col;
+            let mut end = col + 1;
+            loop {
+                if end < COLS && joins(end) {
+                    end += 1;
+                } else if end + 1 < COLS
+                    && page.cell(row, end).bg == bg
+                    && page.cell(row, end).glyph == Glyph::Blank
+                    && joins(end + 1)
+                {
+                    end += 2;
+                } else {
+                    break;
+                }
+            }
+            row_runs.push(TextRun {
+                row,
+                start,
+                end,
+                centred: None,
+            });
+            col = end;
+        }
+
+        // Find runs centred alone in a same-background block.
+        for run in &mut row_runs {
+            let bg = page.cell(row, run.start).bg;
+            let mut seg_start = run.start;
+            while seg_start > 0 && page.cell(row, seg_start - 1).bg == bg {
+                seg_start -= 1;
+            }
+            let mut seg_end = run.end;
+            while seg_end < COLS && page.cell(row, seg_end).bg == bg {
+                seg_end += 1;
+            }
+            let (left, right) = (run.start - seg_start, seg_end - run.end);
+            if left >= 2 && right >= 2 && left.abs_diff(right) <= 2 {
+                run.centred = Some((seg_start, seg_end));
+            }
+        }
+        for i in 0..row_runs.len() {
+            if let Some((seg_start, seg_end)) = row_runs[i].centred {
+                let crowded = row_runs.iter().enumerate().any(|(j, other)| {
+                    j != i && other.end > seg_start && other.start < seg_end
+                });
+                if crowded {
+                    row_runs[i].centred = None;
+                }
+            }
+        }
+        runs.extend(row_runs);
     }
+
+    // Lines that share a left edge with a nearby line are a left-aligned
+    // list or paragraph, not a centred heading.
+    let starts: Vec<(usize, usize)> = runs.iter().map(|r| (r.row, r.start)).collect();
+    for run in &mut runs {
+        let aligned = starts
+            .iter()
+            .any(|&(row, start)| row != run.row && row.abs_diff(run.row) <= 2 && start == run.start);
+        if aligned {
+            run.centred = None;
+        }
+    }
+    runs
 }
 
 impl Widget for TeletextView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         buf.set_style(area, Style::default().bg(Color::Black));
-        let layout = fit_page(area);
+        let layout = fit_page(area, self.page);
         let rect = layout.rect;
         let (gx, gy) = self.style.grid();
 
+        // Backgrounds, graphics and rules.
         for ty in 0..rect.height {
             for tx in 0..rect.width {
                 let pos = (rect.x + tx, rect.y + ty);
                 let (col, row) = layout.owner(tx, ty);
+                let cell = self.page.cell(row, col);
+                let (x0, w) = layout.col_span(col);
+                let (y0, h) = layout.row_span(row);
 
-                if let Some((ch, cell)) = self.text_at(&layout, tx, ty, col, row) {
-                    let mut style = Style::default()
-                        .fg(cell.fg.to_color())
-                        .bg(cell.bg.to_color());
-                    if cell.height == Height::DoubleTop {
-                        style = style.add_modifier(Modifier::BOLD);
+                if let Glyph::Char(ch) = cell.glyph {
+                    if is_rule(ch) && ty == y0 + (h - 1) / 2 {
+                        let style = Style::default().fg(cell.fg.to_color()).bg(cell.bg.to_color());
+                        buf[pos].set_char(ch).set_style(style);
+                        continue;
                     }
-                    buf[pos].set_char(ch).set_style(style);
-                    continue;
                 }
 
-                // Sample the page at each sub-block centre and reduce to two colours.
+                // Sample each sub-block centre and reduce to two colours.
                 let mut samples = [TtColor::Black; 6];
                 let mut n = 0;
                 for j in 0..gy {
                     for i in 0..gx {
-                        let u = (f32::from(tx) + (f32::from(i) + 0.5) / f32::from(gx))
-                            / f32::from(layout.scale_x);
-                        let v = (f32::from(ty) + (f32::from(j) + 0.5) / f32::from(gy))
-                            / f32::from(layout.scale_y);
-                        samples[n] = self.color_at(u, v);
+                        let fu = (f32::from(tx - x0) + (f32::from(i) + 0.5) / f32::from(gx))
+                            / f32::from(w);
+                        let fv = (f32::from(ty - y0) + (f32::from(j) + 0.5) / f32::from(gy))
+                            / f32::from(h);
+                        samples[n] = color_at(cell, fu, fv);
                         n += 1;
                     }
                 }
                 let samples = &samples[..n];
-                let (bg, fg) = two_most_common(samples, self.page.cell(row, col).bg);
+                let (bg, fg) = two_most_common(samples, cell.bg);
                 let mut bits = 0u8;
                 for (k, &c) in samples.iter().enumerate() {
                     if Some(c) == fg {
@@ -641,68 +811,61 @@ impl Widget for TeletextView<'_> {
                     .set_style(Style::default().fg(fg.to_color()).bg(bg.to_color()));
             }
         }
+
+        // Text, drawn as ordinary runs of characters rather than one
+        // character per (possibly wide) cell, so words stay readable.
+        for run in text_runs(self.page) {
+            let first = self.page.cell(run.row, run.start);
+            let rows = if first.height == Height::DoubleTop { 2 } else { 1 };
+            let top = layout.row_starts[run.row];
+            let bottom = layout.row_starts[(run.row + rows).min(ROWS)];
+            let y = top + (bottom - top - 1) / 2;
+            let len = (run.end - run.start) as u16;
+            let x = match run.centred {
+                Some((seg_start, seg_end)) => {
+                    let (a, b) = (layout.col_starts[seg_start], layout.col_starts[seg_end]);
+                    a + (b - a).saturating_sub(len) / 2
+                }
+                None => layout.col_starts[run.start],
+            };
+            for (k, col) in (run.start..run.end).enumerate() {
+                let (tx, ty) = (x + k as u16, y);
+                if tx >= rect.width || ty >= rect.height {
+                    continue;
+                }
+                let cell = self.page.cell(run.row, col);
+                let ch = text_char(cell).unwrap_or(' ');
+                let mut style = Style::default().fg(cell.fg.to_color()).bg(first.bg.to_color());
+                if first.height == Height::DoubleTop {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                buf[(rect.x + tx, rect.y + ty)].set_char(ch).set_style(style);
+            }
+        }
     }
 }
 
-impl TeletextView<'_> {
-    /// The character to draw at terminal cell (tx, ty), if that cell is the
-    /// anchor of a text cell. Text sits in the first column of its span and
-    /// the middle row (spanning both rows for double height).
-    fn text_at(
-        &self,
-        layout: &PageLayout,
-        tx: u16,
-        ty: u16,
-        col: usize,
-        row: usize,
-    ) -> Option<(char, Cell)> {
-        let home = match self.page.cell(row, col).height {
-            Height::DoubleBottom => row.checked_sub(1)?,
-            _ => row,
-        };
-        let cell = *self.page.cell(home, col);
-        let Glyph::Char(ch) = cell.glyph else {
-            return None;
-        };
-        let rows: u16 = if cell.height == Height::DoubleTop {
-            2
-        } else {
-            1
-        };
-        let anchor_y = layout.row_start(home) + (rows * layout.scale_y - 1) / 2;
-        // Rules are stretched across the whole span so lines stay unbroken.
-        let in_column = if matches!(ch, '─' | '━') {
-            tx / layout.scale_x == col as u16
-        } else {
-            tx == layout.col_start(col)
-        };
-        (in_column && ty == anchor_y).then_some((ch, cell))
-    }
-
-    /// Colour at a point in page coordinates (columns, rows).
-    fn color_at(&self, u: f32, v: f32) -> TtColor {
-        let col = (u.max(0.0) as usize).min(COLS - 1);
-        let row = (v.max(0.0) as usize).min(ROWS - 1);
-        let fu = (u - col as f32).clamp(0.0, 0.999);
-        let fv = (v - row as f32).clamp(0.0, 0.999);
-        let cell = self.page.cell(row, col);
-        let on = match cell.glyph {
-            Glyph::Blank | Glyph::Char(_) => false,
-            Glyph::Mosaic(bits) => {
-                let bit = (fv * 3.0) as u8 * 2 + u8::from(fu >= 0.5);
-                bits & (1 << bit) != 0
-            }
-            Glyph::Bitmap(ink) => {
-                let x = (fu * 16.0) as usize;
-                let y = (fv * 16.0) as usize;
-                ink[y] & (0x8000 >> x) != 0
-            }
-        };
-        if on {
-            cell.fg
-        } else {
-            cell.bg
+/// Colour of a cell at a point within it (fractions of its width and height).
+/// Text cells contribute only their background; text is drawn separately.
+fn color_at(cell: &Cell, fu: f32, fv: f32) -> TtColor {
+    let fu = fu.clamp(0.0, 0.999);
+    let fv = fv.clamp(0.0, 0.999);
+    let on = match cell.glyph {
+        Glyph::Blank | Glyph::Char(_) => false,
+        Glyph::Mosaic(bits) => {
+            let bit = (fv * 3.0) as u8 * 2 + u8::from(fu >= 0.5);
+            bits & (1 << bit) != 0
         }
+        Glyph::Bitmap(ink) => {
+            let x = (fu * 16.0) as usize;
+            let y = (fv * 16.0) as usize;
+            ink[y] & (0x8000 >> x) != 0
+        }
+    };
+    if on {
+        cell.fg
+    } else {
+        cell.bg
     }
 }
 
@@ -914,22 +1077,83 @@ mod tests {
         assert_eq!(lines[8].trim(), "Ultim'ora ILVA");
     }
 
-    #[test]
-    fn fit_page_uses_whole_number_scales() {
-        let fit = |w, h| {
-            let l = fit_page(Rect::new(0, 0, w, h));
-            (l.scale_x, l.scale_y, l.rect.width, l.rect.height)
-        };
-        assert_eq!(fit(40, 25), (1, 1, 40, 25));
-        assert_eq!(fit(80, 24), (2, 1, 80, 24));
-        assert_eq!(fit(120, 38), (2, 1, 80, 25));
-        assert_eq!(fit(80, 60), (2, 1, 80, 25));
-        assert_eq!(fit(140, 50), (3, 2, 120, 50));
-        assert_eq!(fit(200, 60), (4, 2, 160, 50));
-        assert_eq!(fit(30, 10), (1, 1, 30, 10));
+    fn blank_page() -> TeletextPage {
+        TeletextPage {
+            cells: vec![Cell::default(); COLS * ROWS],
+        }
+    }
 
-        let l = fit_page(Rect::new(0, 0, 200, 40));
-        assert_eq!((l.rect.x, l.rect.y), (60, 7));
+    fn write(page: &mut TeletextPage, row: usize, col: usize, text: &str, bg: TtColor) {
+        for (i, ch) in text.chars().enumerate() {
+            let cell = page.cell_mut(row, col + i);
+            cell.bg = bg;
+            if ch != ' ' {
+                cell.glyph = Glyph::Char(ch);
+            }
+        }
+    }
+
+    fn row_text(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect()
+    }
+
+    #[test]
+    fn fit_page_fills_the_area() {
+        let page = blank_page();
+        for (w, h) in [(40, 25), (80, 24), (115, 31), (200, 60)] {
+            let l = fit_page(Rect::new(0, 0, w, h), &page);
+            assert_eq!((l.rect.width, l.rect.height), (w, h));
+            assert_eq!(l.col_starts[COLS], w);
+        }
+        let l = fit_page(Rect::new(0, 0, 30, 10), &page);
+        assert_eq!((l.rect.width, l.rect.height), (30, 10));
+    }
+
+    #[test]
+    fn spare_rows_go_to_empty_rows_first() {
+        let mut page = blank_page();
+        for row in [3, 4, 5, 6, 8, 9] {
+            write(&mut page, row, 1, "testo", TtColor::Black);
+        }
+        let l = fit_page(Rect::new(0, 0, 80, 30), &page);
+        let heights: Vec<u16> = (0..ROWS).map(|r| l.row_span(r).1).collect();
+        // Five spare rows, and plenty of empty rows to take them.
+        assert!([3, 4, 5, 6, 8, 9].iter().all(|&r| heights[r] == 1));
+        assert_eq!(heights.iter().sum::<u16>(), 30);
+    }
+
+    #[test]
+    fn words_are_drawn_without_letter_spacing() {
+        let mut page = blank_page();
+        write(&mut page, 2, 1, "Ciao mondo", TtColor::Black);
+        write(&mut page, 2, 20, "pag.101", TtColor::Black);
+
+        let area = Rect::new(0, 0, 120, 25);
+        let mut buf = Buffer::empty(area);
+        TeletextView::new(&page, BlockStyle::Sextant).render(area, &mut buf);
+        let line = row_text(&buf, 2);
+        // The run starts where its first cell does; the second run keeps its
+        // own position (column 20 of 40 is terminal column 60).
+        assert_eq!(&line[3..13], "Ciao mondo");
+        assert_eq!(&line[60..67], "pag.101");
+    }
+
+    #[test]
+    fn headings_stay_centred_in_their_box() {
+        let mut page = blank_page();
+        for col in 10..30 {
+            page.cell_mut(5, col).bg = TtColor::Green;
+        }
+        write(&mut page, 5, 16, "SU RAI3", TtColor::Green);
+
+        let area = Rect::new(0, 0, 120, 25);
+        let mut buf = Buffer::empty(area);
+        TeletextView::new(&page, BlockStyle::Sextant).render(area, &mut buf);
+        let line = row_text(&buf, 5);
+        let at = line.find("SU RAI3").unwrap();
+        // Box spans terminal columns 30..90: centred text starts at 56.
+        assert_eq!(at, 56);
+        assert_eq!(buf[(56, 5)].bg, Color::Rgb(0, 255, 0));
     }
 
     #[test]

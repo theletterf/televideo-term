@@ -7,7 +7,7 @@ A high-performance command-line interface for browsing RAI Televideo, the Italia
 ## Features
 
 - **Three views**: Starts in the teletext view. Press `v` to cycle to the original PNG image, then to a plain text mode with word-wrapping and native terminal text selection.
-- **Terminal-native teletext view**: Rebuilds each page from RAI's image as real teletext (colors, block graphics, double-height text) and draws it with terminal characters. Text stays real text, and the page scales to the terminal in whole steps (40×25, 80×25, 120×50, 160×50…) so graphics stay sharp.
+- **Terminal-native teletext view**: Rebuilds each page from RAI's image as real teletext (colors, block graphics, double-height text) and draws it with terminal characters. The page fills the terminal: graphics and colored boxes stretch to fit, while text stays real, normally spaced text at its place on the page.
 - **Automatic terminal graphics detection** for the image view: Supports iTerm2, Kitty, Sixel, and Unicode half-block fallback via `ratatui-image`.
 - **Responsive non-blocking TUI**: Fetches pages on a background worker thread so the interface never freezes while loading.
 - **Smart page & sub-page navigation**: Uses RAI's live page index to step cleanly between available pages and sub-pages, plus direct 3-digit page jumping.
