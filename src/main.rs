@@ -592,7 +592,7 @@ fn run_cli(args: &[String]) -> Result<()> {
     let area = ratatui::layout::Rect::new(0, 0, cols, rows);
     let mut buf = ratatui::buffer::Buffer::empty(area);
     ratatui::widgets::Widget::render(TeletextView::new(&decoded, style), area, &mut buf);
-    let page_rect = teletext::fit_page(area).rect;
+    let page_rect = teletext::fit_page(area, &decoded).rect;
 
     let mut out = io::stdout().lock();
     out.write_all(buffer_to_ansi(&buf, page_rect).as_bytes())?;
@@ -771,25 +771,11 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
     }
 }
 
-/// Whether the header and footer bars fit in teletext mode without making
-/// the page smaller or cutting rows off it.
+/// Whether the header and footer bars fit in teletext mode without cutting
+/// rows off the page, which needs at least 25 rows.
 fn teletext_bars(size: ratatui::layout::Rect) -> (bool, bool) {
-    let full = teletext::fit_page(size);
-    let same_with = |bars: u16| {
-        let area = ratatui::layout::Rect {
-            height: size.height.saturating_sub(bars),
-            ..size
-        };
-        let l = teletext::fit_page(area);
-        (l.scale_x, l.scale_y, l.rect.height) == (full.scale_x, full.scale_y, full.rect.height)
-    };
-    if same_with(2) {
-        (true, true)
-    } else if same_with(1) {
-        (false, true)
-    } else {
-        (false, false)
-    }
+    let rows = teletext::ROWS as u16;
+    (size.height >= rows + 2, size.height > rows)
 }
 
 fn render_centered_notice(
@@ -1000,9 +986,7 @@ mod tests {
         assert_eq!(teletext_bars(r(80, 30)), (true, true));
         assert_eq!(teletext_bars(r(80, 26)), (false, true));
         assert_eq!(teletext_bars(r(80, 24)), (false, false));
-        // At 50 rows, keeping the bars would halve the page.
-        assert_eq!(teletext_bars(r(160, 50)), (false, false));
-        assert_eq!(teletext_bars(r(160, 52)), (true, true));
+        assert_eq!(teletext_bars(r(160, 50)), (true, true));
     }
 
     #[test]
